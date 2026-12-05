@@ -42,16 +42,12 @@ def aeso_price_viz():
 def bin_probit(x,y): # Uses binsreg library to plot the binned conditional mean of prices vs flows
 
 
-    tieline = fetch.store_tieline()
-    prices =  fetch.read_aeso_prices()
-    load = fetch.read_load()
+    combined = fetch.combined_data()
 
    ## prices = prices[prices["pool_price"] != 0] #Drop 0 prices as there were 2406 of them and they were filling up multiple bins and not allowing CI's
    ##prices = prices[prices["pool_price"] != 999.99] #Drop 999.99 prices as that's when AESO Caps prices
 
 
-    combined = pd.merge(tieline, load, on="datetime", how="inner")
-    combined = pd.merge(combined, prices, on="datetime", how="inner")
 
     combined = combined.rename(columns={
         "AB Tielines": "BC-AB tie-line flow (MW)",

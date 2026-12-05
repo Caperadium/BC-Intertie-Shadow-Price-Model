@@ -5,5 +5,7 @@ __pycache__/
 *.db
 TODO.txt
 writeup.yaml
-DATA/interchange/
-
+DATA/interchange/HourlyTieline*
+aeso_prices
+ail_forecasts
+williston_lake_reservoir.csv

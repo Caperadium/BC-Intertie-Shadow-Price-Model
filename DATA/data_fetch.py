@@ -75,6 +75,35 @@ def save_price_data(response,conn):
 
         return
 
+
+def store_water_data(): #stores water data from the water folder into an SQL database, also adds historical averages and anomaly (current height - historical average)
+# column header is "Value"
+#values are daily average, one value per day
+
+    DB = "water_level.db"
+    TABLE = "water_level"
+    CSV = PROJECT_ROOT / "water_data/williston_lake_reservoir.csv"
+    levels = pd.read_csv(CSV, skiprows=1)
+    levels["Date"] = pd.to_datetime(levels["Date"], format="%Y/%m/%d")  # daily, LST day, no tz
+    if "PARAM" in levels.columns:
+        levels = levels[levels["PARAM"] == 2]   # 2 = water level 
+    levels["Value"] = levels["Value"].astype(float)
+
+    with sqlite3.connect(DB) as conn:
+        levels.to_sql(TABLE, conn, if_exists="replace", index=False)
+
+
+    conn.close()
+
+def read_water_data():
+    TABLE = "water_level"
+    DB = "water_level.db"
+
+    with sqlite3.connect(DB) as conn:
+        return pd.read_sql_query(f"SELECT * FROM {TABLE}", conn, parse_dates=["Date"])
+    
+
+
 def get_aeso_price():
 
     conn = sqlite3.connect("aeso_prices.db")
@@ -211,3 +240,30 @@ def read_aeso_prices():
     df["pool_price"] = pd.to_numeric(df["pool_price"], errors="coerce")
     return df
 
+
+def combined_data():
+
+    tieline = store_tieline()
+    prices =  read_aeso_prices()
+    load = read_load()
+    water_levels = read_water_data()
+
+    combined = pd.merge(tieline, load, on="datetime", how="inner")
+    combined = pd.merge(combined, prices, on="datetime", how="inner")
+
+    water_levels = water_levels[["Date", "Value"]].rename(columns={"Value": "williston_level"}) #read water data csv and rename Value column to williston_level column
+    water_levels["Date"] = pd.to_datetime(water_levels["Date"])
+    water_levels["Date"] = water_levels["Date"] + pd.Timedelta(days=1) #shift days down by one so day D only see's day D-1
+    water_levels["week"] = water_levels["Date"].dt.isocalendar().week
+    water_levels["hist_avg"] = water_levels.groupby("week")["williston_level"].transform(lambda week: week.expanding().mean()) #groups levels values by week of the year then calculates expanding historical averages for each week of the year
+    water_levels["water_anomaly"] = water_levels["williston_level"] - water_levels["hist_avg"] #creates new column of water anomaly which is the difference between the historical average and current level. Normalizes seasonal differences. ie expected availability/scarcity of water
+
+    combined["Date"] = (
+        combined["datetime"].dt.tz_convert("Etc/GMT+8").dt.tz_localize(None).dt.normalize()
+    )
+
+    combined = pd.merge(combined, water_levels[["Date", "williston_level", "water_anomaly"]], on="Date", how="left").drop(columns="Date")
+
+    return combined
+
+combined_data()
