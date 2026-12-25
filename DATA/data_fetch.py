@@ -14,9 +14,9 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 
 DATA_DIR = PROJECT_ROOT / "interchange"
 
-
-
-# get_aeso_price fetches latest AESO pool price data
+DB = PROJECT_ROOT / "bc_ab_power.db"
+BACKFILL_START = datetime(2012, 1, 1, tzinfo=timezone.utc)
+NUM_INTERCHANGE_FILES = 15
 
 load_dotenv()
 
@@ -24,9 +24,47 @@ AESO_API_KEY = os.environ["AESO_API_KEY"]
 GRIDSTATUS_API_KEY = os.environ["GRIDSTATUS_API_KEY"]
 
 
+def call_interchange_data():
+    # BC Hydro hourly tieline data. ab_flow: positive = BC exports to AB, negative = BC imports from AB. MW.
+    # Timestamps are local prevailing Pacific time, hour-ending; converted to UTC hour-beginning.
+    dfs = []
+    files = {}
+
+    for file in Path(DATA_DIR).glob("*.xls"):
+        files[int(file.stem[-4:])] = file
+
+    min_date = min(files.keys())
+
+    for i in range(NUM_INTERCHANGE_FILES):
+        dfs.append(pd.read_excel(files[min_date], engine="xlrd", header=1))
+        min_date += 1
+
+    df = pd.concat(dfs, ignore_index=True)
+
+    # HE1 = 00:00-01:00, so hour start = HE - 1
+    df["datetime"] = pd.to_datetime(df["Date"]) + pd.to_timedelta(df["HE"] - 1, unit="h")
+
+    # America/Vancouver: DST switches up to 2026, permanent UTC-7 after Mar 8, 2026.
+    # ambiguous="infer": repeated HE2 on fall-back days resolved by row order.
+    # nonexistent=-1h: on spring-forward days, a row starting at the skipped 02:00 is moved to 01:00.
+    #   2014, 2020-2026 style (HE2 skipped): HE3 is the real 01:00-02:00 hour, so this places it correctly.
+    #   Other years (HE3 is a 0/0 placeholder): it collides with the real HE2 and is dropped below.
+    df["datetime"] = (
+        df["datetime"]
+        .dt.tz_localize("America/Vancouver", ambiguous="infer", nonexistent=pd.Timedelta("-1h"))
+        .dt.tz_convert("UTC")
+    )
+    df = df.drop_duplicates(subset="datetime", keep="first")
+
+    df = df[["datetime", "AB Tielines"]].rename(columns={"AB Tielines": "ab_flow"})
+
+    return df
+                    
+
+
 def call_price_data(startDate, endDate):
 
-    headers = headers={"API-KEY": AESO_API_KEY,
+    headers={"API-KEY": AESO_API_KEY,
                        "Accept-Encoding": "br, gzip"}
 
     response = requests.get(
@@ -38,40 +76,46 @@ def call_price_data(startDate, endDate):
     return response
 
 
-def call_load_data(startDate, endDate):
-
-    all_rows = []
-
-    headers={"x-api-key": GRIDSTATUS_API_KEY,}
-    url = "https://api.gridstatus.io/v1/datasets/aeso_load_forecast/query"
-    params={"start_time": startDate,
-                     "end_time": endDate,
-                     "publish_time": "latest",
-                     "cursor" : ""
-                     }
-    
-    response = requests.get(url,headers=headers, params=params)
+def gridstatus_get(url, headers, params, max_retries=6):
+    # Free/basic tier: 1 req/s, 30 req/min, 600 req/hr. Space requests and back off on 429.
+    for attempt in range(max_retries):
+        time.sleep(2.5)
+        response = requests.get(url, headers=headers, params=params)
+        if response.status_code != 429:
+            response.raise_for_status()
+            return response.json()
+        wait = int(response.headers.get("Retry-After", 15 * 2 ** attempt))
+        print(f"429 from GridStatus, waiting {wait}s (attempt {attempt + 1}/{max_retries})")
+        time.sleep(wait)
     response.raise_for_status()
-    body = response.json()
 
-    all_rows.extend(body['data'])
 
-    while body['meta'].get('hasNextPage'):
-        params["cursor"] = body['meta']['cursor']
-        time.sleep(2)
-        response = requests.get(url,headers=headers,params=params)
-        response.raise_for_status()
-        body = response.json()
-        all_rows.extend(body['data'])
+def call_load_data(startDate, endDate):
+    all_rows = []
+    headers = {"x-api-key": GRIDSTATUS_API_KEY}
+    url = "https://api.gridstatus.io/v1/datasets/aeso_load_forecast/query"
+    params = {"start_time": startDate,
+              "end_time": endDate,
+              "publish_time": "latest",
+              "cursor": ""}
+
+    body = gridstatus_get(url, headers, params)
+    all_rows.extend(body["data"])
+
+    while body["meta"].get("hasNextPage"):
+        params["cursor"] = body["meta"]["cursor"]
+        body = gridstatus_get(url, headers, params)
+        all_rows.extend(body["data"])
 
     return all_rows
 
 def save_price_data(response,conn):
-        
+
+        TABLE = "aeso_prices"
         data = response.json()
         records = data["return"]["Pool Price Report"]
         df = pd.DataFrame(records)
-        df.to_sql("aeso_prices", conn, if_exists="append", index=False)
+        df.to_sql(TABLE, conn, if_exists="append", index=False)
 
         return
 
@@ -80,7 +124,6 @@ def store_water_data(): #stores water data from the water folder into an SQL dat
 # column header is "Value"
 #values are daily average, one value per day
 
-    DB = "water_level.db"
     TABLE = "water_level"
     CSV = PROJECT_ROOT / "water_data/williston_lake_reservoir.csv"
     levels = pd.read_csv(CSV, skiprows=1)
@@ -96,154 +139,129 @@ def store_water_data(): #stores water data from the water folder into an SQL dat
     conn.close()
 
 def read_water_data():
+
     TABLE = "water_level"
-    DB = "water_level.db"
 
     with sqlite3.connect(DB) as conn:
         return pd.read_sql_query(f"SELECT * FROM {TABLE}", conn, parse_dates=["Date"])
     
 
 
-def get_aeso_price():
-
-    conn = sqlite3.connect("aeso_prices.db")
+def store_price_data():
+    conn = sqlite3.connect(DB)
     cursor = conn.cursor()
+    TABLE = "aeso_prices"
 
-    try: # If data already exists on device fetches latest data starting from latest in db
-
-        cursor.execute("SELECT MAX(begin_datetime_utc) FROM aeso_prices")
+    try:  # table exists: refresh from the latest stored date to today
+        cursor.execute(f"SELECT MAX(begin_datetime_utc) FROM {TABLE}")
         result = cursor.fetchone()
         if result[0] is None:
             raise sqlite3.OperationalError
-        
+
         latest_date = result[0][:10]
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
-        cursor.execute("DELETE FROM aeso_prices WHERE begin_datetime_utc >= ?", (latest_date,)) # delete data from latest date to today to avoid duplicates
+        cursor.execute(f"DELETE FROM {TABLE} WHERE begin_datetime_utc >= ?", (latest_date,))
         conn.commit()
 
-        response = call_price_data(latest_date, today)
+        save_price_data(call_price_data(latest_date, today), conn)
 
-        save_price_data(response,conn)
-
-    except sqlite3.OperationalError: # If no data currently exists on device, fetch latest data starting from 5 years ago from current time
+    except sqlite3.OperationalError:  # no table: backfill from BACKFILL_START in 1-year chunks
+        start = BACKFILL_START
         today = datetime.now(timezone.utc)
-        startDate = today - relativedelta(years=5)  # Sets start day to be exactly 5 years ago from today
-
-        for i in range(5):
-
-            endDate = startDate + timedelta(days=365)
-
-            response = call_price_data(startDate.strftime("%Y-%m-%d"), endDate.strftime("%Y-%m-%d"))
-
-            startDate += timedelta(days=365)
-
-            save_price_data(response,conn)
-
-
-    cursor.execute(''' CREATE TABLE IF NOT EXISTS aeso_prices (
-                            begin_datetime_utc DATETIME,
-                            pool_price INTEGER)''')
-    
-    df = pd.read_sql_query("SELECT * FROM aeso_prices", conn)
-    
-    df["datetime"] = pd.to_datetime(df["begin_datetime_utc"],utc=True)
-    
-    df["pool_price"] = pd.to_numeric(df["pool_price"], errors="coerce")
+        while start < today:
+            end = min(start + timedelta(days=365), today)
+            save_price_data(call_price_data(start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")), conn)
+            start = end
 
     conn.close()
 
-   
 
 
+def get_interchange(): # stores tieline flows between Alberta and BC, Sask, Montana. Positive flows are from AB to destination
 
-def store_tieline(): #stores local tieline xls data in dataframe and returns data frame for future use
-
-    #positive values are exports from BC to AB, negative are imports from AB to BC. Data is in MW
-    #sorts xls interchange files by date and stores in data frame. Files must end with YYYY.xls, returns dataframes
-    dfs = []
-    files = {}
-
-
-    for file in Path(DATA_DIR).glob("*.xls"):
-        files[int(file.stem[-4:])] = file
-
-    min_date = min(files.keys())
-
-    for i in range(7):
-
-        dfs.append(pd.read_excel(files[min_date], engine="xlrd", header=1))
-        min_date += 1
-
-    df = pd.concat(dfs, ignore_index=True)
-    df["datetime"] = pd.to_datetime(df["Date"]) + pd.to_timedelta(df["HE"]-1, unit="h") # add another column which combines date and hour column into one
-    #Unknown how the HE time got affected since BC went to permanent daylight time (UTC -7). Do not trust results past November 1 2026
-    df["datetime"] = df["datetime"].dt.tz_localize("Etc/GMT+8").dt.tz_convert("UTC") #converts constant UTC-8 time from BC Hydro data to UTC.
-
-    return df
-
-def get_ail_forecasts(): #Fetches latest and historical AIL forcast data from AESO. Forecasts were run once per day returning data from 7am of the call date to 6am the next day
-
-    conn = sqlite3.connect("ail_forecasts.db")
+    conn = sqlite3.connect(DB)
     cursor = conn.cursor()
+    TABLE = "interchange"
+    df = call_interchange_data()
+    
+    cursor.execute(f''' CREATE TABLE IF NOT EXISTS {TABLE} (
+                            time_utc DATETIME,
+                            british_columbia_flow INTEGER)''')
+    
+    df.to_sql(TABLE, conn, if_exists="replace", index=False)
 
-    try: # If data already exists on device fetches latest data starting from latest in db
+    conn.close()
 
-        cursor.execute("SELECT MAX(interval_end_utc) FROM ail_forecasts")
+
+
+def get_ail_forecasts():
+    conn = sqlite3.connect(DB)
+    cursor = conn.cursor()
+    TABLE = "ail_forecasts"
+
+    try:  # table exists: refresh from the latest stored date to today
+        cursor.execute(f"SELECT MAX(interval_start_utc) FROM {TABLE}")
         result = cursor.fetchone()
         if result[0] is None:
             raise sqlite3.OperationalError
-        
+
         latest_date = result[0][:10]
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
-        cursor.execute("DELETE FROM ail_forecasts WHERE interval_end_utc >= ?", (latest_date,)) # delete data from latest date to today to avoid duplicates
+        cursor.execute(f"DELETE FROM {TABLE} WHERE interval_start_utc >= ?", (latest_date,))
         conn.commit()
 
-        response = call_load_data(latest_date, today)
+        pd.DataFrame(call_load_data(latest_date, today)).to_sql(TABLE, conn, if_exists="append", index=False)
 
-        df = pd.DataFrame(response)
-        df.to_sql("ail_forecasts", conn, if_exists="append", index=False)
-
-
-    except sqlite3.OperationalError: # If no data currently exists on device, fetch latest data starting from 5 years ago from current time
+    except sqlite3.OperationalError:  # no table: backfill from BACKFILL_START in 1-year chunks
+        start = BACKFILL_START
         today = datetime.now(timezone.utc)
-        startDate = today - relativedelta(years=5)  # Sets start day to be exactly 5 years ago from today
+        while start < today:
+            end = min(start + timedelta(days=365), today)
+            rows = call_load_data(start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d"))
+            pd.DataFrame(rows).to_sql(TABLE, conn, if_exists="append", index=False)
+            start = end
 
-        for i in range(5):
-
-            endDate = startDate + timedelta(days=365)
-
-            response = call_load_data(startDate.strftime("%Y-%m-%d"), endDate.strftime("%Y-%m-%d"))
-
-            startDate += timedelta(days=365)
-
-            df = pd.DataFrame(response)
-            df.to_sql("ail_forecasts", conn, if_exists="append", index=False) #
-
+    conn.close()
 
 def read_load():
 
-    conn = sqlite3.connect("ail_forecasts.db")
-    df = pd.read_sql_query("SELECT * FROM ail_forecasts", conn)
+    TABLE = "ail_forecasts"
+    conn = sqlite3.connect(DB)
+    df = pd.read_sql_query(f"SELECT * FROM {TABLE}", conn)
     df["datetime"] = pd.to_datetime(df["interval_start_utc"], utc=True)
     conn.close()
+    df = df.drop_duplicates(subset="datetime", keep="last")
 
     return df
 
 def read_aeso_prices():
+    TABLE = "aeso_prices"
+    conn = sqlite3.connect(DB)
 
-    conn = sqlite3.connect("aeso_prices.db")
-    df = pd.read_sql_query("SELECT * FROM aeso_prices", conn)
+    df = pd.read_sql_query(f"SELECT * FROM {TABLE}", conn)
     conn.close()
     df["datetime"] = pd.to_datetime(df["begin_datetime_utc"], utc=True)
     df["pool_price"] = pd.to_numeric(df["pool_price"], errors="coerce")
+    df = df.drop_duplicates(subset="datetime", keep="last")
     return df
+
+def read_interchange():
+    TABLE = "interchange"
+    conn = sqlite3.connect(DB)
+    df = pd.read_sql_query(f"SELECT * FROM {TABLE}", conn)
+    conn.close()
+    df["datetime"] = pd.to_datetime(df["datetime"], utc=True)
+    df = df.drop_duplicates(subset="datetime", keep="last")
+    return df
+
+
 
 
 def combined_data():
 
-    tieline = store_tieline()
+    tieline = read_interchange()
     prices =  read_aeso_prices()
     load = read_load()
     water_levels = read_water_data()
@@ -265,5 +283,6 @@ def combined_data():
     combined = pd.merge(combined, water_levels[["Date", "williston_level", "water_anomaly"]], on="Date", how="left").drop(columns="Date")
 
     return combined
-
-combined_data()
+if __name__ == "__main__":
+    get_interchange()
+    combined_data()
