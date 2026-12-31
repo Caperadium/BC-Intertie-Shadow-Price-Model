@@ -9,3 +9,5 @@ DATA/interchange/HourlyTieline*
 aeso_prices
 ail_forecasts
 williston_lake_reservoir.csv
+DATA/exports_*.png
+!DATA/exports_monthly_threshold.png

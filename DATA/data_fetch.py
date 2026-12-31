@@ -90,6 +90,7 @@ def gridstatus_get(url, headers, params, max_retries=6):
     response.raise_for_status()
 
 
+
 def call_load_data(startDate, endDate):
     all_rows = []
     headers = {"x-api-key": GRIDSTATUS_API_KEY}
@@ -256,8 +257,14 @@ def read_interchange():
     df = df.drop_duplicates(subset="datetime", keep="last")
     return df
 
-
-
+def read_forecasts():
+    TABLE = "ail_forecasts"
+    conn = sqlite3.connect(DB)
+    df = pd.read_sql_query(f"SELECT * FROM {TABLE}", conn)
+    conn.close()
+    df["datetime"] = pd.to_datetime(df["datetime"], utc=True)
+    df = df.drop_duplicates(subset="datetime", keep="last")
+    return df
 
 def combined_data():
 
@@ -280,9 +287,23 @@ def combined_data():
         combined["datetime"].dt.tz_convert("Etc/GMT+8").dt.tz_localize(None).dt.normalize()
     )
 
+#Drop 0 prices as there were 2406 of them and they were filling up multiple bins and not allowing CI's for binsreg
+    combined = combined[combined["pool_price"] != 0] 
+
     combined = pd.merge(combined, water_levels[["Date", "williston_level", "water_anomaly"]], on="Date", how="left").drop(columns="Date")
+#create new column of lagged prices closer to what Powerex actually sees before submitting trade. Attempts to remove some endogeneity   
+    lagged = prices[["datetime", "pool_price"]].rename(columns={"pool_price": "pool_price_lag"})
+    lagged["datetime"] = lagged["datetime"] + pd.Timedelta(hours=2)
+    combined = pd.merge(combined, lagged, on = "datetime", how="left")
+#Drop 0 prices as there were 2406 of them and they were filling up multiple bins and not allowing CI's for binsreg
+    combined = combined[combined["pool_price_lag"] != 0]
+
+
+    combined["ln_price_lag"] = np.log(combined["pool_price_lag"])
+    combined["storage"] = pd.qcut(combined["water_anomaly"], q=3, labels=["low", "normal", "high"])
+    combined["ln_price"] = np.log(combined["pool_price"])
 
     return combined
 if __name__ == "__main__":
-    get_interchange()
+    get_ail_forecasts()
     combined_data()
